@@ -2,14 +2,6 @@
 
 import type React from "react"
 import { useCallback, useEffect, useRef, useState } from "react"
-import {
-  PDFDocument,
-  StandardFonts,
-  rgb,
-  degrees,
-  type PDFFont,
-  type PDFPage,
-} from "pdf-lib"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -21,13 +13,6 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/ui/select"
-import {
   FileText,
   UploadCloud,
   PenLine,
@@ -35,6 +20,10 @@ import {
   CheckCircle2,
   Loader2,
   RotateCcw,
+  ShieldCheck,
+  Copy,
+  Check,
+  QrCode,
 } from "lucide-react"
 
 type SignerData = {
@@ -46,42 +35,41 @@ type SignerData = {
   organizacion: string
 }
 
-type PageTarget = "last" | "first" | "all"
-
-const BLUE = rgb(0.18, 0.16, 0.42) // azul/violeta de marca Emprenor
-const BLACK = rgb(0.1, 0.1, 0.12)
-const GRAY = rgb(0.45, 0.45, 0.5)
-const HAIRLINE = rgb(0.82, 0.82, 0.88)
-const TINT = rgb(0.96, 0.96, 0.99)
-
-/** Formato de fecha tipo Acrobat: 2026.06.17 22:41:08 -03'00' */
-function formatSignatureDate(d: Date) {
-  const p = (n: number) => String(n).padStart(2, "0")
-  const offMin = -d.getTimezoneOffset()
-  const sign = offMin >= 0 ? "+" : "-"
-  const abs = Math.abs(offMin)
-  const offset = `${sign}${p(Math.floor(abs / 60))}'${p(abs % 60)}'`
-  return `${d.getFullYear()}.${p(d.getMonth() + 1)}.${p(d.getDate())} ${p(
-    d.getHours(),
-  )}:${p(d.getMinutes())}:${p(d.getSeconds())} ${offset}`
+type SignResult = {
+  code: string
+  verifId: string
+  verifyUrl: string
+  date: string
+  originalHash: string
+  signedHash: string
+  pageCount: number
+  algorithm: string
+  certSubject: string
+  certFingerprint: string
+  fileName: string
+  pdfUrl: string
 }
 
-function makeVerificationId() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789"
-  let out = ""
-  for (let i = 0; i < 12; i++) {
-    out += chars[Math.floor(Math.random() * chars.length)]
-    if (i === 3 || i === 7) out += "-"
-  }
-  return out
+/** Fecha legible con zona horaria de Argentina (solo para la vista previa). */
+function formatPreviewDate(d: Date) {
+  return new Intl.DateTimeFormat("es-AR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+    timeZone: "America/Argentina/Buenos_Aires",
+    timeZoneName: "shortOffset",
+  }).format(d)
 }
 
 export function DocumentSigner() {
   const [file, setFile] = useState<File | null>(null)
   const [signing, setSigning] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [signedUrl, setSignedUrl] = useState<string | null>(null)
-  const [signedName, setSignedName] = useState<string>("")
+  const [result, setResult] = useState<SignResult | null>(null)
   const [dragging, setDragging] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
@@ -93,7 +81,7 @@ export function DocumentSigner() {
     cargo: "",
     organizacion: "",
   })
-  const [pageTarget, setPageTarget] = useState<PageTarget>("all")
+  const [motivo, setMotivo] = useState("")
 
   const update = (key: keyof SignerData) => (e: React.ChangeEvent<HTMLInputElement>) =>
     setData((d) => ({ ...d, [key]: e.target.value }))
@@ -106,7 +94,7 @@ export function DocumentSigner() {
 
   const onSelectFile = useCallback((f: File | null) => {
     setError(null)
-    setSignedUrl(null)
+    setResult(null)
     if (!f) return
     if (f.type !== "application/pdf" && !f.name.toLowerCase().endsWith(".pdf")) {
       setError("Por favor subí un archivo PDF válido.")
@@ -121,185 +109,50 @@ export function DocumentSigner() {
     onSelectFile(e.dataTransfer.files?.[0] ?? null)
   }
 
-  // Altura de la banda de pie que se reserva en cada hoja para el sello.
-  const BAND_H = 60
-
-  /**
-   * Dibuja un sello horizontal de certificación dentro de la banda inferior
-   * reservada (y ∈ [0, BAND_H]). Como la banda se agrega como espacio en blanco
-   * extra al pie de la página, el sello NUNCA cubre el contenido original.
-   */
-  function drawFooterSeal(
-    page: PDFPage,
-    opts: {
-      fontBold: PDFFont
-      font: PDFFont
-      logo: any
-      date: string
-      verifId: string
-      pageLabel: string
-    },
-  ) {
-    const { fontBold, font, logo, date, verifId, pageLabel } = opts
-    const pageW = page.getWidth()
-    const padX = 36
-    const top = BAND_H
-    const innerW = pageW - padX * 2
-
-    // Fondo claro de la banda + línea/acento superior de marca
-    page.drawRectangle({ x: 0, y: 0, width: pageW, height: BAND_H, color: TINT })
-    page.drawRectangle({ x: 0, y: top - 2, width: pageW, height: 2, color: BLUE })
-    page.drawLine({
-      start: { x: 0, y: top },
-      end: { x: pageW, y: top },
-      thickness: 0.75,
-      color: HAIRLINE,
-    })
-
-    // --- Logo (alineado a la izquierda, centrado vertical) ---
-    const logoW = 80
-    const logoH = logo.height * (logoW / logo.width)
-    const logoX = padX
-    page.drawImage(logo, { x: logoX, y: (BAND_H - logoH) / 2, width: logoW, height: logoH })
-
-    // Divisor vertical después del logo
-    const div1 = logoX + logoW + 16
-    page.drawLine({
-      start: { x: div1, y: 12 },
-      end: { x: div1, y: top - 12 },
-      thickness: 0.75,
-      color: HAIRLINE,
-    })
-
-    // --- Columna 1: entidad certificadora + fecha ---
-    const col1 = div1 + 16
-    page.drawText("FIRMADO ELECTRÓNICAMENTE POR", {
-      x: col1,
-      y: top - 18,
-      size: 6,
-      font: fontBold,
-      color: BLUE,
-      characterSpacing: 0.4,
-    })
-    page.drawText("Emprenor · Gestión Documental Electrónica", {
-      x: col1,
-      y: top - 30,
-      size: 7.5,
-      font: fontBold,
-      color: BLUE,
-    })
-    page.drawText(date, { x: col1, y: top - 41, size: 7.5, font, color: GRAY })
-
-    // --- Columna 2: datos del firmante ---
-    const col2 = col1 + 196
-    page.drawText(`${data.nombre} ${data.apellido}`.trim(), {
-      x: col2,
-      y: top - 18,
-      size: 9,
-      font: fontBold,
-      color: BLACK,
-    })
-    const sub = [data.cargo.trim(), data.organizacion.trim()].filter(Boolean).join(" · ")
-    if (sub) page.drawText(sub, { x: col2, y: top - 30, size: 7, font, color: rgb(0.25, 0.25, 0.3) })
-    const docLine = [
-      `DNI ${data.dni.trim()}`,
-      data.matricula.trim() ? `Mat. ${data.matricula.trim()}` : "",
-    ]
-      .filter(Boolean)
-      .join("   ·   ")
-    page.drawText(docLine, { x: col2, y: top - 41, size: 7, font, color: GRAY })
-
-    // --- Bloque derecho: ID de verificación + paginado (alineado a la derecha) ---
-    const rightX = padX + innerW
-    const idLabel = "ID DE VERIFICACIÓN"
-    const idText = verifId
-    const idLabelW = fontBold.widthOfTextAtSize(idLabel, 6)
-    const idTextW = fontBold.widthOfTextAtSize(idText, 8)
-    page.drawText(idLabel, {
-      x: rightX - idLabelW,
-      y: top - 18,
-      size: 6,
-      font: fontBold,
-      color: GRAY,
-      characterSpacing: 0.4,
-    })
-    page.drawText(idText, {
-      x: rightX - idTextW,
-      y: top - 30,
-      size: 8,
-      font: fontBold,
-      color: BLUE,
-    })
-    const pageW2 = font.widthOfTextAtSize(pageLabel, 6.5)
-    page.drawText(pageLabel, {
-      x: rightX - pageW2,
-      y: top - 41,
-      size: 6.5,
-      font,
-      color: GRAY,
-    })
-  }
-
   async function handleSign() {
     if (!file || !formValid) return
     setSigning(true)
     setError(null)
+    setResult(null)
     try {
-      const [pdfBytes, logoBytes] = await Promise.all([
-        file.arrayBuffer(),
-        fetch("/emprenor-logo.png").then((r) => r.arrayBuffer()),
-      ])
+      const fd = new FormData()
+      fd.append("file", file)
+      fd.append("nombre", data.nombre)
+      fd.append("apellido", data.apellido)
+      fd.append("dni", data.dni)
+      fd.append("matricula", data.matricula)
+      fd.append("cargo", data.cargo)
+      fd.append("organizacion", data.organizacion)
+      fd.append("motivo", motivo)
 
-      const pdfDoc = await PDFDocument.load(pdfBytes)
-      const logo = await pdfDoc.embedPng(logoBytes)
-      const font = await pdfDoc.embedFont(StandardFonts.Helvetica)
-      const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold)
-
-      const date = formatSignatureDate(new Date())
-      const verifId = makeVerificationId()
-
-      const pages = pdfDoc.getPages()
-      const total = pages.length
-      let targetIdx: number[]
-      if (pageTarget === "all") targetIdx = pages.map((_, i) => i)
-      else if (pageTarget === "first") targetIdx = [0]
-      else targetIdx = [total - 1]
-
-      for (const i of targetIdx) {
-        const page = pages[i]
-        // Reservamos una banda en blanco al pie: crecemos la página y
-        // desplazamos el contenido original hacia arriba para no taparlo.
-        const w = page.getWidth()
-        const h = page.getHeight()
-        page.setSize(w, h + BAND_H)
-        page.translateContent(0, BAND_H)
-        drawFooterSeal(page, {
-          fontBold,
-          font,
-          logo,
-          date,
-          verifId,
-          pageLabel: `Página ${i + 1} de ${total}`,
-        })
+      const res = await fetch("/api/sign", { method: "POST", body: fd })
+      const json = await res.json()
+      if (!res.ok || !json.ok) {
+        throw new Error(json.error || "No se pudo firmar el documento.")
       }
 
-      // metadata
-      pdfDoc.setTitle(file.name.replace(/\.pdf$/i, "") + " (Firmado)")
-      pdfDoc.setProducer("Emprenor · Gestión Documental Electrónica")
-      pdfDoc.setAuthor(`${data.nombre} ${data.apellido}`.trim())
-      pdfDoc.setSubject(
-        `Firmado electrónicamente por ${data.nombre} ${data.apellido} - DNI ${data.dni} - ID ${verifId}`,
-      )
-      pdfDoc.setKeywords(["firma electrónica", "Emprenor", verifId])
+      // Decodificar el PDF firmado a un blob descargable.
+      const bytes = Uint8Array.from(atob(json.pdfBase64), (c) => c.charCodeAt(0))
+      const blob = new Blob([bytes], { type: "application/pdf" })
+      const pdfUrl = URL.createObjectURL(blob)
 
-      const out = await pdfDoc.save()
-      const blob = new Blob([out], { type: "application/pdf" })
-      const url = URL.createObjectURL(blob)
-      setSignedUrl(url)
-      setSignedName(file.name.replace(/\.pdf$/i, "") + "-firmado.pdf")
+      setResult({
+        code: json.code,
+        verifId: json.verifId,
+        verifyUrl: json.verifyUrl,
+        date: json.date,
+        originalHash: json.originalHash,
+        signedHash: json.signedHash,
+        pageCount: json.pageCount,
+        algorithm: json.algorithm,
+        certSubject: json.certSubject,
+        certFingerprint: json.certFingerprint,
+        fileName: json.fileName,
+        pdfUrl,
+      })
     } catch (e) {
       console.log("[v0] Error firmando PDF:", (e as Error).message)
-      setError("No se pudo firmar el documento. Verificá que el PDF no esté protegido.")
+      setError((e as Error).message || "No se pudo firmar el documento.")
     } finally {
       setSigning(false)
     }
@@ -307,15 +160,15 @@ export function DocumentSigner() {
 
   function reset() {
     setFile(null)
-    setSignedUrl(null)
+    setResult(null)
     setError(null)
     if (fileInputRef.current) fileInputRef.current.value = ""
   }
 
   const [previewDate, setPreviewDate] = useState<string>("")
   useEffect(() => {
-    setPreviewDate(formatSignatureDate(new Date()))
-    const id = setInterval(() => setPreviewDate(formatSignatureDate(new Date())), 1000)
+    setPreviewDate(formatPreviewDate(new Date()))
+    const id = setInterval(() => setPreviewDate(formatPreviewDate(new Date())), 1000)
     return () => clearInterval(id)
   }, [])
 
@@ -330,7 +183,7 @@ export function DocumentSigner() {
               Datos del firmante
             </CardTitle>
             <CardDescription>
-              Completá los datos antes de firmar. Quedan registrados en el sello.
+              Completá los datos antes de firmar. Quedan registrados en el sello y en el certificado.
             </CardDescription>
           </CardHeader>
           <CardContent className="grid gap-4 sm:grid-cols-2">
@@ -340,6 +193,9 @@ export function DocumentSigner() {
             <Field id="matricula" label="Matrícula" value={data.matricula} onChange={update("matricula")} placeholder="MP 1234 (opcional)" />
             <Field id="cargo" label="Cargo" value={data.cargo} onChange={update("cargo")} placeholder="Asistente administrativo (opcional)" />
             <Field id="organizacion" label="Empresa / Departamento / Área" required value={data.organizacion} onChange={update("organizacion")} placeholder="Dirección de Servicios" />
+            <div className="sm:col-span-2">
+              <Field id="motivo" label="Motivo de la firma" value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Conformidad y autoría del documento (opcional)" />
+            </div>
           </CardContent>
         </Card>
 
@@ -349,7 +205,7 @@ export function DocumentSigner() {
               <FileText className="size-4 text-primary" aria-hidden />
               Documento a firmar
             </CardTitle>
-            <CardDescription>Subí el PDF que querés firmar.</CardDescription>
+            <CardDescription>Subí el PDF que querés firmar digitalmente.</CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
             <button
@@ -385,21 +241,12 @@ export function DocumentSigner() {
               />
             </button>
 
-            <div className="grid gap-2">
-              <Label>Hojas a sellar</Label>
-              <Select value={pageTarget} onValueChange={(v) => setPageTarget(v as PageTarget)}>
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="all">Todas las hojas (recomendado)</SelectItem>
-                  <SelectItem value="last">Solo última hoja</SelectItem>
-                  <SelectItem value="first">Solo primera hoja</SelectItem>
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                El sello se agrega como pie de página en una franja reservada, por lo que no cubre el
-                contenido original del documento.
+            <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-3 text-xs text-muted-foreground">
+              <ShieldCheck className="mt-0.5 size-4 shrink-0 text-primary" aria-hidden />
+              <p>
+                Se aplica una firma digital criptográfica (PAdES) verificable en Adobe Acrobat, un
+                sello visible con código QR en el pie de cada hoja y un registro de verificación en
+                línea. El sello no cubre el contenido original.
               </p>
             </div>
 
@@ -420,9 +267,9 @@ export function DocumentSigner() {
                 ) : (
                   <PenLine className="size-4" aria-hidden />
                 )}
-                Firmar documento
+                {signing ? "Firmando…" : "Firmar documento"}
               </Button>
-              {(file || signedUrl) && (
+              {(file || result) && (
                 <Button variant="outline" onClick={reset} className="gap-2">
                   <RotateCcw className="size-4" aria-hidden />
                   Reiniciar
@@ -438,7 +285,7 @@ export function DocumentSigner() {
         </Card>
       </div>
 
-      {/* Columna derecha: vista previa del sello + descarga */}
+      {/* Columna derecha: vista previa del sello + resultado */}
       <div className="flex flex-col gap-6">
         <Card>
           <CardHeader>
@@ -448,7 +295,6 @@ export function DocumentSigner() {
             </CardDescription>
           </CardHeader>
           <CardContent>
-            {/* Simulación de hoja con el sello como pie de página */}
             <div className="overflow-hidden rounded-md border border-border bg-card shadow-md">
               <div className="space-y-2 p-4">
                 <div className="h-2 w-3/4 rounded bg-muted" />
@@ -459,19 +305,22 @@ export function DocumentSigner() {
               {/* Banda de pie reservada para el sello */}
               <div className="border-t-2 border-primary bg-accent/60">
                 <div className="flex items-center gap-3 p-3">
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src="/emprenor-logo.png" alt="Logo Emprenor" className="h-5 w-auto shrink-0" />
-                  <div className="h-9 w-px shrink-0 bg-border" />
+                  <div className="flex size-12 shrink-0 items-center justify-center rounded border border-border bg-card text-muted-foreground">
+                    <QrCode className="size-8" aria-hidden />
+                  </div>
+                  <div className="h-11 w-px shrink-0 bg-border" />
                   <div className="min-w-0 leading-tight">
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src="/emprenor-logo.png" alt="Logo Emprenor" className="mb-1 h-4 w-auto" />
                     <p className="text-[8px] font-semibold tracking-wide text-primary">
                       FIRMADO ELECTRÓNICAMENTE POR
                     </p>
                     <p className="truncate text-[10px] font-semibold text-primary">
-                      Emprenor · Gestión Documental Electrónica
+                      Emprenor · Gestión Documental
                     </p>
                     <p className="text-[9px] text-muted-foreground">{previewDate}</p>
                   </div>
-                  <div className="h-9 w-px shrink-0 bg-border" />
+                  <div className="h-11 w-px shrink-0 bg-border" />
                   <div className="min-w-0 leading-tight">
                     <p className="truncate text-[11px] font-semibold text-foreground">
                       {data.nombre || "Nombre"} {data.apellido || "Apellido"}
@@ -486,38 +335,77 @@ export function DocumentSigner() {
                       {data.matricula ? `   ·   Mat. ${data.matricula}` : ""}
                     </p>
                   </div>
-                  <div className="ml-auto shrink-0 text-right leading-tight">
-                    <p className="text-[8px] font-semibold tracking-wide text-muted-foreground">
-                      ID DE VERIFICACIÓN
-                    </p>
-                    <p className="text-[10px] font-semibold text-primary">XXXX-XXXX-XXXX</p>
-                    <p className="text-[8px] text-muted-foreground">Página 1 de 1</p>
-                  </div>
                 </div>
               </div>
             </div>
           </CardContent>
         </Card>
 
-        {signedUrl && (
+        {result && (
           <Card className="border-primary">
             <CardHeader>
               <CardTitle className="flex items-center gap-2 text-base text-primary">
                 <CheckCircle2 className="size-5" aria-hidden />
                 Documento firmado
               </CardTitle>
-              <CardDescription>Ya podés descargar tu PDF con el sello aplicado.</CardDescription>
+              <CardDescription>
+                Firma digital PAdES aplicada y registrada. Guardá el código de verificación.
+              </CardDescription>
             </CardHeader>
-            <CardContent className="flex flex-col gap-3">
-              <a href={signedUrl} download={signedName}>
+            <CardContent className="flex flex-col gap-4">
+              <a href={result.pdfUrl} download={result.fileName}>
                 <Button className="w-full gap-2">
                   <Download className="size-4" aria-hidden />
                   Descargar PDF firmado
                 </Button>
               </a>
+
+              <dl className="grid gap-2 rounded-md border border-border bg-muted/30 p-3 text-xs">
+                <Row label="Código de verificación">
+                  <CopyValue value={result.code} strong />
+                </Row>
+                <Row label="ID de verificación">
+                  <span className="font-mono">{result.verifId}</span>
+                </Row>
+                <Row label="Fecha y hora">
+                  <span>{result.date}</span>
+                </Row>
+                <Row label="Hojas selladas">
+                  <span>{result.pageCount}</span>
+                </Row>
+                <Row label="Algoritmo">
+                  <span className="text-right">{result.algorithm}</span>
+                </Row>
+                <Row label="Hash SHA-256 (firmado)">
+                  <CopyValue value={result.signedHash} mono truncate />
+                </Row>
+                <Row label="Certificado">
+                  <span className="text-right">{result.certSubject}</span>
+                </Row>
+              </dl>
+
+              <div className="flex flex-col gap-2 rounded-md border border-border p-3 text-xs">
+                <p className="font-medium text-foreground">Cómo verificar este documento</p>
+                <p className="text-muted-foreground">
+                  1. Escaneá el QR del pie o ingresá el código en el portal de verificación.
+                </p>
+                <p className="text-muted-foreground">
+                  2. En Adobe Acrobat, abrí el panel de firmas para validar la firma digital PAdES.
+                </p>
+                <a
+                  href={`/verificar?codigo=${result.code}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="mt-1 inline-flex w-fit items-center gap-1 font-medium text-primary underline underline-offset-2"
+                >
+                  <ShieldCheck className="size-3.5" aria-hidden />
+                  Abrir portal de verificación
+                </a>
+              </div>
+
               <iframe
                 title="Vista previa del PDF firmado"
-                src={signedUrl}
+                src={result.pdfUrl}
                 className="h-72 w-full rounded-md border border-border"
               />
             </CardContent>
@@ -525,6 +413,50 @@ export function DocumentSigner() {
         )}
       </div>
     </div>
+  )
+}
+
+function Row({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <dt className="shrink-0 text-muted-foreground">{label}</dt>
+      <dd className="min-w-0 text-right text-foreground">{children}</dd>
+    </div>
+  )
+}
+
+function CopyValue({
+  value,
+  strong,
+  mono,
+  truncate,
+}: {
+  value: string
+  strong?: boolean
+  mono?: boolean
+  truncate?: boolean
+}) {
+  const [copied, setCopied] = useState(false)
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        navigator.clipboard?.writeText(value)
+        setCopied(true)
+        setTimeout(() => setCopied(false), 1500)
+      }}
+      className={`inline-flex max-w-full items-center gap-1 text-right hover:text-primary ${
+        strong ? "font-semibold text-primary" : ""
+      } ${mono ? "font-mono" : ""}`}
+      title="Copiar"
+    >
+      <span className={truncate ? "truncate" : ""}>{value}</span>
+      {copied ? (
+        <Check className="size-3 shrink-0" aria-hidden />
+      ) : (
+        <Copy className="size-3 shrink-0 opacity-60" aria-hidden />
+      )}
+    </button>
   )
 }
 
